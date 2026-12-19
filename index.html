@@ -105,6 +105,8 @@
   .bseat select { background: #181b22; color: var(--text); border: 1px solid var(--line);
     border-radius: 5px; padding: 3px 5px; font-size: 14px; font-weight: 700; cursor: pointer; }
   .bseat select:disabled { opacity: .35; cursor: default; }
+  .bmatch.invalid { border-color: var(--accent); }
+  .binvalid { font-size: 11px; font-weight: 800; color: var(--accent); margin-top: 6px; }
   .champ { margin-top: 6px; font-size: 15px; font-weight: 800; }
   .champ b { color: var(--accent); }
   .bnote { font-size: 11px; color: var(--muted); margin-top: 6px; }
@@ -180,7 +182,7 @@
       <h2>Standings</h2>
       <div id="standingsBody"></div>
       <div class="legend" id="progress"></div>
-      <div class="legend">Tiebreak: points → head-to-head (2-player ties) → wins → round difference.</div>
+      <div class="legend">Tiebreak: points → head-to-head (wins, then round difference) → overall wins → overall round difference.</div>
     </div>
   </div>
 
@@ -189,7 +191,7 @@
       <h2 style="margin:0">Double-Elimination Bracket</h2>
       <div class="controls" style="margin:0">
         <button class="ctl" onclick="reseedBracket()">Re-seed from standings</button>
-        <button class="ctl" onclick="resetBracket()">Reset bracket</button>
+        <button class="ctl" onclick="resetBracket()">Reset bracket scores</button>
       </div>
     </div>
     <div class="champ" id="champLine"></div>
@@ -220,6 +222,9 @@
     if (TARGETS.includes(savedT)) winTarget = savedT;
   } catch(e) {}
   const nm = p => names[p] || ('P'+p);
+  const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
   const GLABEL = ['A','B'];
 
   // ---------- schedule generation ----------
@@ -230,13 +235,21 @@
     return [[1,2,3,4],[5,6,7,8]];
   }
 
-  // Leg 1 = every pair once. Leg 2 = the same pairs with sides switched (revenge).
+  // Leg 1 = every pair once, with Left/Right balanced per player.
+  // Circle-style orientation: for group positions i<j, the lower index sits
+  // Left when (j-i) is at most floor((n-1)/2); otherwise the higher index does.
+  // Leg 2 = the same pairs with sides switched (revenge).
   function legMatches(group, gi, leg){
     const m = [];
+    const n = group.length;
+    const half = Math.floor((n - 1) / 2);
     for (let i=0;i<group.length;i++)
       for (let j=i+1;j<group.length;j++){
-        m.push(leg === 1 ? {l:group[i], r:group[j], g:gi, leg:1}
-                         : {l:group[j], r:group[i], g:gi, leg:2});
+        const iLeft = (j - i) <= half;
+        const leftP  = iLeft ? group[i] : group[j];
+        const rightP = iLeft ? group[j] : group[i];
+        m.push(leg === 1 ? {l:leftP, r:rightP, g:gi, leg:1}
+                         : {l:rightP, r:leftP, g:gi, leg:2});
       }
     return m;
   }
@@ -358,7 +371,7 @@
       div.className = 'pfield';
       const gtag = groups.length>1 ? `<span class="gtag">Grp ${GLABEL[groupOf[p]]}</span>` : '';
       div.innerHTML = `<label>P${p}</label>${gtag}
-        <input id="pn${p}" value="${nm(p).replace(/"/g,'&quot;')}" maxlength="16" oninput="rename(${p}, this.value)">`;
+        <input id="pn${p}" value="${escapeHtml(nm(p))}" maxlength="16" oninput="rename(${p}, this.value)">`;
       pgrid.appendChild(div);
     }
   }
@@ -443,6 +456,7 @@
   }
 
   function resetScores(){
+    if (!confirm('Reset all group results? Bracket results are kept.')) return;
     scores = MATCHES.map(() => [null,null]);
     MATCHES.forEach((_,i)=>{ document.getElementById('sl'+i).value=''; document.getElementById('sr'+i).value=''; });
     saveSchedule();
@@ -513,7 +527,8 @@
     // stats per player
     const stat = {};
     for (let p=1;p<=playerCount;p++) stat[p]={pts:0,w:0,l:0,rf:0,ra:0};
-    const h2h = {};   // h2h[winner][loser] = wins in their meetings
+    const h2h = {};    // h2h[winner][loser] = wins in their meetings
+    const h2hR = {};   // h2hR[p][q] = {rf, ra} rounds p won/lost vs q
     let played = 0;
 
     MATCHES.forEach((m,i) => {
@@ -538,6 +553,13 @@
       stat[res.loser].rf  += res.lRnds; stat[res.loser].ra += res.wRnds;
       (h2h[res.winner] = h2h[res.winner] || {});
       h2h[res.winner][res.loser] = (h2h[res.winner][res.loser] || 0) + 1;
+      const addH2hR = (p, q, rf, ra) => {
+        (h2hR[p] = h2hR[p] || {});
+        const rec = (h2hR[p][q] = h2hR[p][q] || {rf:0, ra:0});
+        rec.rf += rf; rec.ra += ra;
+      };
+      addH2hR(m.l, m.r, scores[i][0], scores[i][1]);
+      addH2hR(m.r, m.l, scores[i][1], scores[i][0]);
       pt.textContent = `+3 / +${res.lPts}`;
     });
 
@@ -562,6 +584,11 @@
             const aw = (h2h[a.p] && h2h[a.p][b.p]) || 0;
             const bw = (h2h[b.p] && h2h[b.p][a.p]) || 0;
             if (aw !== bw) return bw - aw;   // more wins over the other -> higher
+            // 1–1 (or 0–0): break with head-to-head round difference
+            const recA = (h2hR[a.p] && h2hR[a.p][b.p]) || {rf:0, ra:0};
+            const recB = (h2hR[b.p] && h2hR[b.p][a.p]) || {rf:0, ra:0};
+            const ard = recA.rf - recA.ra, brd = recB.rf - recB.ra;
+            if (ard !== brd) return brd - ard;
           }
           return b.w - a.w || b.rd - a.rd || a.p - b.p;
         });
@@ -575,7 +602,7 @@
         if (idx===0 && row.pts>0) tr.className='leader';
         const rd = (row.rd>0?'+':'')+row.rd;
         tr.innerHTML = `<td class="rank">${idx+1}</td>
-          <td class="pname">${nm(row.p)}</td>
+          <td class="pname">${escapeHtml(nm(row.p))}</td>
           <td class="pts">${row.pts}</td>
           <td>${row.w}-${row.l}</td>
           <td>${row.rf}:${row.ra} <span class="vs">(${rd})</span></td>`;
@@ -698,10 +725,66 @@
     return `<select onchange="setBScore('${id}',${side},this.value)">${roundOptions(cur)}</select>`;
   }
 
+  function bScoreInvalid(id){
+    const sc = bScores[id];
+    if (!sc || sc[0]==null || sc[1]==null) return false;
+    if (sc[0] === sc[1]) return true;
+    return Math.max(sc[0], sc[1]) !== winTarget;
+  }
+
+  function clearMatchCache(){
+    for (const k in _mcache) delete _mcache[k];
+  }
+
+  // winner/loser identity of a decided match; used to detect stale downstream seats
+  function matchOutcomeKey(id){
+    const r = matchResult(id);
+    if (r === undefined) return 'pending';
+    if (r === 'BYE') return 'BYE';
+    return (r.winner == null ? '' : r.winner) + '/' + (r.loser == null ? '' : r.loser);
+  }
+
+  function matchDependsOn(def, srcId){
+    const refs = [def.a, def.b];
+    if (refs.some(r => (r[0]==='win' || r[0]==='los') && r[1]===srcId)) return true;
+    if (srcId === 'GF' && refs.some(r => r[0]==='gfw' || r[0]==='gfl')) return true;
+    return false;
+  }
+
+  function downstreamMatchIds(id){
+    const out = [];
+    const seen = new Set();
+    const walk = src => {
+      BR_DEFS.forEach(d => {
+        if (matchDependsOn(d, src) && !seen.has(d.id)){
+          seen.add(d.id);
+          out.push(d.id);
+          walk(d.id);
+        }
+      });
+    };
+    walk(id);
+    return out;
+  }
+
+  function clearDownstreamScores(id){
+    downstreamMatchIds(id).forEach(did => { delete bScores[did]; });
+  }
+
   function setBScore(id, side, val){
+    clearMatchCache();
+    const before = matchOutcomeKey(id);
+    const resetBefore = id === 'GF' ? bracketNeedsReset() : false;
+
     if (!bScores[id]) bScores[id] = [null,null];
     bScores[id][side] = val==='' ? null : +val;
     if (!bracketLocked){ bracketLocked = true; }  // freeze seeds on first entry
+
+    clearMatchCache();
+    const after = matchOutcomeKey(id);
+    if (before !== after) clearDownstreamScores(id);
+    else if (id === 'GF' && resetBefore && !bracketNeedsReset()) delete bScores['GF2'];
+
     saveBracketState();
     render();
   }
@@ -768,9 +851,11 @@
                         && B.pid && B.pid!=='BYE' && B.pid!==undefined;
           const selA = canScore ? bScore(d.id,0) : `<select disabled><option></option></select>`;
           const selB = canScore ? bScore(d.id,1) : `<select disabled><option></option></select>`;
-          col += `<div class="bmatch"><div class="mid">${matchLabel(d.id)}</div>
-            <div class="${A.cls}"><span class="bn">${A.label}</span>${selA}</div>
-            <div class="${B.cls}"><span class="bn">${B.label}</span>${selB}</div></div>`;
+          const invalid = canScore && bScoreInvalid(d.id);
+          const warn = invalid ? `<div class="binvalid">⚠ invalid score — one side must reach ${winTarget}, and the score cannot be a draw</div>` : '';
+          col += `<div class="bmatch${invalid?' invalid':''}"><div class="mid">${matchLabel(d.id)}</div>
+            <div class="${A.cls}"><span class="bn">${escapeHtml(A.label)}</span>${selA}</div>
+            <div class="${B.cls}"><span class="bn">${escapeHtml(B.label)}</span>${selB}</div>${warn}</div>`;
         });
         if (col) secCols += `<div class="bcol"><div class="rlabel">${rd}</div>${col}</div>`;
       });
@@ -784,16 +869,16 @@
     const fin = matchResult(finalId);
     const champLine = document.getElementById('champLine');
     if (fin && fin!=='BYE' && !fin.auto){
-      champLine.innerHTML = `🏆 Champion: <b>${nm(fin.winner)}</b>`;
+      champLine.innerHTML = `🏆 Champion: <b>${escapeHtml(nm(fin.winner))}</b>`;
     } else if (fin && fin.auto){
-      champLine.innerHTML = `🏆 Champion: <b>${nm(fin.winner)}</b> (bye)`;
+      champLine.innerHTML = `🏆 Champion: <b>${escapeHtml(nm(fin.winner))}</b> (bye)`;
     } else champLine.innerHTML = '';
 
     const note = document.getElementById('brNote');
     if (!bracketLocked)
       note.textContent = 'Seeds update live from standings. Bracket locks when you enter the first bracket score.';
     else
-      note.textContent = 'Bracket locked (seeds frozen). Use “Re-seed from standings” to rebuild from current standings.';
+      note.textContent = 'Bracket locked (seeds frozen). “Reset bracket scores” keeps these seeds; “Re-seed from standings” rebuilds from current standings.';
 
     // final placements
     const places = finalPlacements(showReset);
@@ -802,13 +887,14 @@
       const medal = {1:'🥇',2:'🥈',3:'🥉'};
       pbox.innerHTML = `<h3>Final Placements</h3><table><tbody>` +
         places.map(r => `<tr><td class="rank">${medal[r.place]||r.place}</td>`+
-          `<td class="pname">${nm(r.pid)}</td></tr>`).join('') +
+          `<td class="pname">${escapeHtml(nm(r.pid))}</td></tr>`).join('') +
         `</tbody></table>`;
     } else pbox.innerHTML = '';
   }
 
   function reseedBracket(){
-    if (bracketLocked && !confirm('Re-seed from current standings? This clears bracket results.')) return;
+    if ((bracketLocked || Object.keys(bScores).length) &&
+        !confirm('Re-seed from current standings? This clears bracket results and applies the latest seeds.')) return;
     bScores = {};
     bracketLocked = false;
     bracketSeeds = liveSeeds.slice();
@@ -817,10 +903,8 @@
   }
 
   function resetBracket(){
-    if (!confirm('Reset the bracket? Group results are kept.')) return;
+    if (!confirm('Reset bracket scores? Current seeds are kept. Group results are kept.')) return;
     bScores = {};
-    bracketLocked = false;
-    bracketSeeds = liveSeeds.slice();
     saveBracketState();
     render();
   }
@@ -873,10 +957,10 @@
           else localStorage.removeItem('tekkenBracket'+n);
         } catch(e){}
       });
-      // active count + match length (files saved before this setting default to 3)
+      // active count + match length; missing winTarget uses the app default (5)
       if (COUNTS.includes(state.playerCount)) playerCount = state.playerCount;
       try { localStorage.setItem('tekkenCount', playerCount); } catch(e){}
-      winTarget = TARGETS.includes(state.winTarget) ? state.winTarget : 3;
+      winTarget = TARGETS.includes(+state.winTarget) ? +state.winTarget : 5;
       try { localStorage.setItem('tekkenTarget', winTarget); } catch(e){}
 
       // rebuild everything from the restored state
